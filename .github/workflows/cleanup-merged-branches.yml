@@ -45,7 +45,9 @@ jobs:
           echo "远程分支总数: $total (dry_run=$DRY_RUN)"
 
           fetch_prs() { # $1=repo  $2=head 过滤(spec，跨仓库格式 owner:branch)
-            gh api "repos/$1/pulls?state=all&head=$2&per_page=100" \
+            # 分支名中的 # 在 URL 中会被当作 fragment 截断，必须编码为 %23
+            local head_enc=${2//#/%23}
+            gh api "repos/$1/pulls?state=all&head=$head_enc&per_page=100" \
               --jq '.[] | [.state, (.merged_at // "-"), (.number | tostring), .base.ref, .title] | @tsv' \
               2>/dev/null || true
           }
