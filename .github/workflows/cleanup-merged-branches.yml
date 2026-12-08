@@ -1,0 +1,115 @@
+name: Cleanup merged branches
+
+# 自动检测并删除 origin(fork) 上“对应 PR 已合并”的分支。
+# 判定逻辑：对每个非保护分支，查询本仓库及 upstream(yunionio/cloudpods) 中
+# 以该分支为 head 的 PR；若存在 open PR 则保留，若存在已合并 PR 则删除。
+# 注意：受分支保护规则保护的分支无法通过 GITHUB_TOKEN 删除，已在保护名单中跳过。
+
+on:
+  schedule:
+    - cron: "30 18 * * *"   # 每天 02:30 (UTC+8)
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run：只检测并报告，不实际删除"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write        # 删除分支所需
+  pull-requests: read    # 读取 PR 状态
+
+env:
+  UPSTREAM_REPO: yunionio/cloudpods
+  # 受保护、永不删除的分支（正则，ERE）：默认分支、release 镜像分支、upstream 跟踪分支
+  PROTECTED_BRANCHES_REGEX: '^(master|release/.+|upstream/.+)$'
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Detect and delete merged branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO="$GITHUB_REPOSITORY"
+          OWNER="${REPO%%/*}"
+          PROTECTED_RE="${PROTECTED_BRANCHES_REGEX}"
+
+          gh api "repos/$REPO/branches?per_page=100" --paginate --jq '.[].name' | sort > /tmp/branches.txt
+          total=$(wc -l < /tmp/branches.txt)
+          echo "远程分支总数: $total (dry_run=$DRY_RUN)"
+
+          fetch_prs() { # $1=repo  $2=head 过滤(spec，跨仓库格式 owner:branch)
+            gh api "repos/$1/pulls?state=all&head=$2&per_page=100" \
+              --jq '.[] | [.state, (.merged_at // "-"), (.number | tostring), .base.ref, .title] | @tsv' \
+              2>/dev/null || true
+          }
+
+          merged_count=0; protected_count=0; open_count=0; keep_count=0
+          deleted_count=0; failed_count=0
+          : > /tmp/summary.md
+
+          while IFS= read -r branch; do
+            if [[ "$branch" =~ $PROTECTED_RE ]]; then
+              protected_count=$((protected_count + 1))
+              continue
+            fi
+            prs=$( { fetch_prs "$REPO" "$branch"; fetch_prs "$UPSTREAM_REPO" "$OWNER:$branch"; } )
+            if [[ -z "$prs" ]]; then
+              keep_count=$((keep_count + 1))   # 无任何 PR，无法判定，保留
+              continue
+            fi
+            if grep -q '^open' <<<"$prs"; then
+              open_count=$((open_count + 1))   # 有 open PR，保留
+              continue
+            fi
+            merged_lines=$(awk -F'\t' '$2 != "-"' <<<"$prs")
+            if [[ -z "$merged_lines" ]]; then
+              keep_count=$((keep_count + 1))   # PR 已关闭但未合并，保留
+              continue
+            fi
+            merged_count=$((merged_count + 1))
+            info=$(head -1 <<<"$merged_lines" | awk -F'\t' '{printf "PR#%s -> %s (merged %s)", $3, $4, $2}')
+            if [[ "$DRY_RUN" == "true" ]]; then
+              echo "[dry-run] 将删除: $branch ($info)"
+              echo "- [dry-run] $branch — $info" >> /tmp/summary.md
+            elif gh api -X DELETE "repos/$REPO/git/refs/heads/$branch"; then
+              deleted_count=$((deleted_count + 1))
+              echo "[deleted] $branch ($info)"
+              echo "- [x] $branch — $info" >> /tmp/summary.md
+            else
+              failed_count=$((failed_count + 1))
+              echo "[FAILED] $branch"
+              echo "- [FAILED] $branch — $info" >> /tmp/summary.md
+            fi
+          done < /tmp/branches.txt
+
+          {
+            echo "## 分支清理结果"
+            echo ""
+            echo "| 项目 | 数量 |"
+            echo "| --- | --- |"
+            echo "| 远程分支总数 | $total |"
+            echo "| 受保护跳过 (master/release/*/upstream/*) | $protected_count |"
+            echo "| 有 open PR 保留 | $open_count |"
+            echo "| PR 已合并 | $merged_count |"
+            if [[ "$DRY_RUN" == "true" ]]; then
+              echo "| 实际删除 (dry-run 未执行) | 0 |"
+            else
+              echo "| 实际删除 | $deleted_count |"
+              echo "| 删除失败 | $failed_count |"
+            fi
+            echo "| 无已合并 PR 保留 | $keep_count |"
+            echo ""
+            cat /tmp/summary.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$failed_count" -gt 0 ]]; then
+            echo "::error::有 $failed_count 个分支删除失败"
+            exit 1
+          fi
