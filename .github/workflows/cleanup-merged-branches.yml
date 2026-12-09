@@ -28,6 +28,9 @@ env:
   UPSTREAM_REPO: yunionio/cloudpods
   # 受保护、永不删除的分支（正则，ERE）：默认分支、release 镜像分支、upstream 跟踪分支
   PROTECTED_BRANCHES_REGEX: '^(master|release/.+|upstream/.+)$'
+  # 可选：upstream 为私有仓库时，需添加 repo secret UPSTREAM_TOKEN（有 upstream 读权限的 PAT），
+  # 否则 fork 的 GITHUB_TOKEN 无法读取私有 upstream 的 PR（查询为空时分支一律保守保留）
+  UPSTREAM_TOKEN: ${{ secrets.UPSTREAM_TOKEN }}
 
 jobs:
   cleanup:
@@ -44,6 +47,9 @@ jobs:
           REPO="$GITHUB_REPOSITORY"
           OWNER="${REPO%%/*}"
           PROTECTED_RE="${PROTECTED_BRANCHES_REGEX}"
+          # 查询 upstream PR 用的 token：优先 UPSTREAM_TOKEN secret（私有 upstream 必需），
+          # 未配置时回退到 GITHUB_TOKEN（upstream 为公开仓库时可用）
+          UPSTREAM_TOK="${UPSTREAM_TOKEN:-$GH_TOKEN}"
 
           # 分支列表：gh api 原始输出管道给 jq（不依赖 gh --jq）
           gh api "repos/$REPO/branches?per_page=100" --paginate \
@@ -58,9 +64,10 @@ jobs:
           # 查询以 $2 为 head 的 PR：
           #   - head 过滤用 owner:branch 格式（分支名中的 # 编码为 %23，避免被当作 URL fragment）
           #   - jq 按 head.ref 二次过滤，防止 API 忽略 head 参数时误判
-          fetch_prs() { # $1=repo  $2=分支名
+          #   - $3 为查询用 token（fork 自身用 GITHUB_TOKEN，upstream 用 UPSTREAM_TOK）
+          fetch_prs() { # $1=repo  $2=分支名  $3=token
             local head_enc=${2//#/%23}
-            gh api "repos/$1/pulls?state=all&head=$OWNER:$head_enc&per_page=100" 2>/dev/null \
+            GH_TOKEN="$3" gh api "repos/$1/pulls?state=all&head=$OWNER:$head_enc&per_page=100" 2>/dev/null \
               | jq -r --arg b "$2" '
                   select(type == "array")
                   | .[]
@@ -68,6 +75,10 @@ jobs:
                   | [.state, (.merged_at // "-"), (.number | tostring), .base.ref, .title]
                   | @tsv' || true
           }
+
+          if [[ -z "${UPSTREAM_TOKEN:-}" ]]; then
+            echo "::warning::未配置 UPSTREAM_TOKEN secret；若 upstream 为私有仓库将无法查询其 PR（相关分支会被保守保留）"
+          fi
 
           merged_count=0; protected_count=0; open_count=0; keep_count=0
           deleted_count=0; failed_count=0
@@ -78,7 +89,7 @@ jobs:
               protected_count=$((protected_count + 1))
               continue
             fi
-            prs=$( { fetch_prs "$REPO" "$branch"; fetch_prs "$UPSTREAM_REPO" "$branch"; } )
+            prs=$( { fetch_prs "$REPO" "$branch" "$GH_TOKEN"; fetch_prs "$UPSTREAM_REPO" "$branch" "$UPSTREAM_TOK"; } )
             if [[ -z "$prs" ]]; then
               keep_count=$((keep_count + 1))   # 无任何 PR，无法判定，保留
               continue
