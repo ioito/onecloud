@@ -115,7 +115,8 @@ jobs:
             if [[ "$DRY_RUN" == "true" ]]; then
               echo "[dry-run] 将删除: $branch ($info)"
               echo "- [dry-run] $branch — $info" >> /tmp/summary.md
-            elif gh api -X DELETE "repos/$REPO/git/refs/heads/$branch"; then
+            elif gh api -X DELETE "repos/$REPO/git/refs/heads/${branch//#/%23}"; then
+              # 分支名中的 # 在 URL 路径里同样会被当作 fragment 截断，必须编码为 %23
               deleted_count=$((deleted_count + 1))
               echo "[deleted] $branch ($info)"
               echo "- [x] $branch — $info" >> /tmp/summary.md
