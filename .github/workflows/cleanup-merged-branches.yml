@@ -1,9 +1,14 @@
 name: Cleanup merged branches
 
 # 自动检测并删除 origin(fork) 上“对应 PR 已合并”的分支。
-# 判定逻辑：对每个非保护分支，查询本仓库及 upstream(yunionio/cloudpods) 中
-# 以该分支为 head 的 PR；若存在 open PR 则保留，若存在已合并 PR 则删除。
-# 注意：受分支保护规则保护的分支无法通过 GITHUB_TOKEN 删除，已在保护名单中跳过。
+# 判定逻辑：对每个非保护分支，查询本仓库及 upstream 中以该分支为 head 的 PR；
+# 若存在 open PR 则保留，若存在已合并 PR 则删除。
+# 安全设计：
+#   - head 过滤统一用 owner:branch 格式（API 只认这个格式，裸分支名会被忽略并返回全部 PR）
+#   - 不用 gh --jq（实测在 Actions runner 上对复杂过滤器可能输出原始 JSON），
+#     改为 gh api 原始输出管道给 jq，并用 jq 按 head.ref 二次过滤
+#   - 删除前严格校验 TSV 格式，任何异常输出一律保守保留
+#   - 受分支保护规则保护的分支无法通过 GITHUB_TOKEN 删除，已在保护名单中跳过
 
 on:
   schedule:
@@ -40,16 +45,28 @@ jobs:
           OWNER="${REPO%%/*}"
           PROTECTED_RE="${PROTECTED_BRANCHES_REGEX}"
 
-          gh api "repos/$REPO/branches?per_page=100" --paginate --jq '.[].name' | sort > /tmp/branches.txt
+          # 分支列表：gh api 原始输出管道给 jq（不依赖 gh --jq）
+          gh api "repos/$REPO/branches?per_page=100" --paginate \
+            | jq -r '.[]?.name // empty' | sort -u > /tmp/branches.txt
           total=$(wc -l < /tmp/branches.txt)
+          if [[ "$total" -eq 0 ]]; then
+            echo "::error::获取分支列表失败（结果为空），中止以免误删"
+            exit 1
+          fi
           echo "远程分支总数: $total (dry_run=$DRY_RUN)"
 
-          fetch_prs() { # $1=repo  $2=head 过滤(spec，跨仓库格式 owner:branch)
-            # 分支名中的 # 在 URL 中会被当作 fragment 截断，必须编码为 %23
+          # 查询以 $2 为 head 的 PR：
+          #   - head 过滤用 owner:branch 格式（分支名中的 # 编码为 %23，避免被当作 URL fragment）
+          #   - jq 按 head.ref 二次过滤，防止 API 忽略 head 参数时误判
+          fetch_prs() { # $1=repo  $2=分支名
             local head_enc=${2//#/%23}
-            gh api "repos/$1/pulls?state=all&head=$head_enc&per_page=100" \
-              --jq '.[] | [.state, (.merged_at // "-"), (.number | tostring), .base.ref, .title] | @tsv' \
-              2>/dev/null || true
+            gh api "repos/$1/pulls?state=all&head=$OWNER:$head_enc&per_page=100" 2>/dev/null \
+              | jq -r --arg b "$2" '
+                  select(type == "array")
+                  | .[]
+                  | select((.head.ref? // "") == $b)
+                  | [.state, (.merged_at // "-"), (.number | tostring), .base.ref, .title]
+                  | @tsv' || true
           }
 
           merged_count=0; protected_count=0; open_count=0; keep_count=0
@@ -61,16 +78,23 @@ jobs:
               protected_count=$((protected_count + 1))
               continue
             fi
-            prs=$( { fetch_prs "$REPO" "$branch"; fetch_prs "$UPSTREAM_REPO" "$OWNER:$branch"; } )
+            prs=$( { fetch_prs "$REPO" "$branch"; fetch_prs "$UPSTREAM_REPO" "$branch"; } )
             if [[ -z "$prs" ]]; then
               keep_count=$((keep_count + 1))   # 无任何 PR，无法判定，保留
               continue
             fi
-            if grep -q '^open' <<<"$prs"; then
+            # 严格校验 TSV 格式：5 个字段且首字段为 open/closed；异常输出一律保留
+            bad_lines=$(awk -F'\t' '(NF != 5) || ($1 != "open" && $1 != "closed")' <<<"$prs")
+            if [[ -n "$bad_lines" ]]; then
+              echo "::error::分支 $branch 的 PR 查询结果格式异常，保守保留"
+              keep_count=$((keep_count + 1))
+              continue
+            fi
+            if awk -F'\t' '$1 == "open" {found=1} END {exit !found}' <<<"$prs"; then
               open_count=$((open_count + 1))   # 有 open PR，保留
               continue
             fi
-            merged_lines=$(awk -F'\t' '$2 != "-"' <<<"$prs")
+            merged_lines=$(awk -F'\t' '$1 == "closed" && $2 != "-" && $2 != ""' <<<"$prs")
             if [[ -z "$merged_lines" ]]; then
               keep_count=$((keep_count + 1))   # PR 已关闭但未合并，保留
               continue
@@ -97,7 +121,7 @@ jobs:
             echo "| 项目 | 数量 |"
             echo "| --- | --- |"
             echo "| 远程分支总数 | $total |"
-            echo "| 受保护跳过 (master/release/*/upstream/*) | $protected_count |"
+            echo "| 受保护跳过 | $protected_count |"
             echo "| 有 open PR 保留 | $open_count |"
             echo "| PR 已合并 | $merged_count |"
             if [[ "$DRY_RUN" == "true" ]]; then
