@@ -1,13 +1,18 @@
 name: Cleanup merged branches
 
 # 自动检测并删除 origin(fork) 上“对应 PR 已合并”的分支。
-# 判定逻辑：对每个非保护分支，查询本仓库及 upstream 中以该分支为 head 的 PR；
-# 若存在 open PR 则保留，若存在已合并 PR 则删除。
-# 安全设计：
+# 判定逻辑：对每个非保护分支，检查以它为 head 的 PR（fork 自身 + upstream）；
+# 存在 open PR 则保留，存在已合并 PR 则删除。
+#
+# 安全与可靠性设计：
 #   - head 过滤统一用 owner:branch 格式（API 只认这个格式，裸分支名会被忽略并返回全部 PR）
 #   - 不用 gh --jq（实测在 Actions runner 上对复杂过滤器可能输出原始 JSON），
 #     改为 gh api 原始输出管道给 jq，并用 jq 按 head.ref 二次过滤
+#   - fork 自身的 PR 一次性拉全建本地索引（通常极少），避免每分支 2 次 API 调用；
+#     索引拉取失败立即中止（防止漏掉 open PR 导致误删）
 #   - 删除前严格校验 TSV 格式，任何异常输出一律保守保留
+#   - API 调用前预检 rate limit；upstream 查询失败重试一次，累计失败过多则熔断中止
+#   - 分支名中的 # 在 URL（查询参数与 ref 路径）中都会被当作 fragment 截断，统一编码为 %23
 #   - 受分支保护规则保护的分支无法通过 GITHUB_TOKEN 删除，已在保护名单中跳过
 
 on:
@@ -29,7 +34,7 @@ env:
   # 受保护、永不删除的分支（正则，ERE）：默认分支、release 镜像分支、upstream 跟踪分支
   PROTECTED_BRANCHES_REGEX: '^(master|release/.+|upstream/.+)$'
   # 可选：upstream 为私有仓库时，需添加 repo secret UPSTREAM_TOKEN（有 upstream 读权限的 PAT），
-  # 否则 fork 的 GITHUB_TOKEN 无法读取私有 upstream 的 PR（查询为空时分支一律保守保留）
+  # 否则 fork 的 GITHUB_TOKEN 无法读取私有 upstream 的 PR（查询失败时分支一律保守保留）
   UPSTREAM_TOKEN: ${{ secrets.UPSTREAM_TOKEN }}
 
 jobs:
@@ -51,6 +56,13 @@ jobs:
           # 未配置时回退到 GITHUB_TOKEN（upstream 为公开仓库时可用）
           UPSTREAM_TOK="${UPSTREAM_TOKEN:-$GH_TOKEN}"
 
+          # rate limit 预检（rate_limit 端点本身不计配额）
+          rl_remaining=$(gh api rate_limit --jq '.resources.core.remaining' 2>/dev/null || echo "")
+          if [[ -n "$rl_remaining" && "$rl_remaining" -lt 300 ]]; then
+            echo "::error::API rate limit 剩余 $rl_remaining < 300，中止本次运行（下次定时运行会重试）"
+            exit 1
+          fi
+
           # 分支列表：gh api 原始输出管道给 jq（不依赖 gh --jq）
           gh api "repos/$REPO/branches?per_page=100" --paginate \
             | jq -r '.[]?.name // empty' | sort -u > /tmp/branches.txt
@@ -61,19 +73,26 @@ jobs:
           fi
           echo "远程分支总数: $total (dry_run=$DRY_RUN)"
 
-          # 查询以 $2 为 head 的 PR：
-          #   - head 过滤用 owner:branch 格式（分支名中的 # 编码为 %23，避免被当作 URL fragment）
-          #   - jq 按 head.ref 二次过滤，防止 API 忽略 head 参数时误判
-          #   - $3 为查询用 token（fork 自身用 GITHUB_TOKEN，upstream 用 UPSTREAM_TOK）
-          fetch_prs() { # $1=repo  $2=分支名  $3=token
-            local head_enc=${2//#/%23}
-            GH_TOKEN="$3" gh api "repos/$1/pulls?state=all&head=$OWNER:$head_enc&per_page=100" 2>/dev/null \
-              | jq -r --arg b "$2" '
-                  select(type == "array")
-                  | .[]
-                  | select((.head.ref? // "") == $b)
-                  | [.state, (.merged_at // "-"), (.number | tostring), .base.ref, .title]
-                  | @tsv' || true
+          # fork 自身的 PR 一次性拉全，建本地索引（head.ref \t state \t merged_at \t number \t base）。
+          # 拉取失败会因 set -e + pipefail 直接中止，避免漏掉 open PR 导致误删。
+          gh api "repos/$REPO/pulls?state=all&per_page=100" --paginate \
+            | jq -r --arg repo "$REPO" '
+                .[]? | select(.head.repo.full_name == $repo)
+                | [.head.ref, .state, (.merged_at // "-"), (.number | tostring), .base.ref] | @tsv' \
+            > /tmp/fork-prs.tsv
+          echo "fork 自身 PR 索引: $(wc -l < /tmp/fork-prs.tsv) 条"
+
+          # upstream PR 查询：每分支 1 次 API 调用；失败重试一次，仍失败返回非零
+          fetch_upstream() { # $1=分支名
+            local head_enc=${1//#/%23} out
+            if ! out=$(GH_TOKEN="$UPSTREAM_TOK" gh api "repos/$UPSTREAM_REPO/pulls?state=all&head=$OWNER:$head_enc&per_page=100" 2>/dev/null); then
+              sleep 10
+              out=$(GH_TOKEN="$UPSTREAM_TOK" gh api "repos/$UPSTREAM_REPO/pulls?state=all&head=$OWNER:$head_enc&per_page=100" 2>/dev/null) || return 1
+            fi
+            printf '%s\n' "$out" | jq -r --arg b "$1" '
+              select(type == "array") | .[]
+              | select((.head.ref? // "") == $b)
+              | [.state, (.merged_at // "-"), (.number | tostring), .base.ref, .title] | @tsv'
           }
 
           if [[ -z "${UPSTREAM_TOKEN:-}" ]]; then
@@ -81,15 +100,27 @@ jobs:
           fi
 
           merged_count=0; protected_count=0; open_count=0; keep_count=0
-          deleted_count=0; failed_count=0
+          deleted_count=0; failed_count=0; query_errors=0
           : > /tmp/summary.md
 
-          while IFS= read -r branch; do
+          # 用 fd 3 读分支列表，避免循环内命令消费 stdin
+          while IFS= read -r branch <&3; do
             if [[ "$branch" =~ $PROTECTED_RE ]]; then
               protected_count=$((protected_count + 1))
               continue
             fi
-            prs=$( { fetch_prs "$REPO" "$branch" "$GH_TOKEN"; fetch_prs "$UPSTREAM_REPO" "$branch" "$UPSTREAM_TOK"; } )
+            # fork 自身的 PR（本地索引，转成统一 TSV: state merged_at number base title）
+            fork_lines=$(awk -F'\t' -v b="$branch" '$1 == b {print $2"\t"$3"\t"$4"\t"$5"\t(fork PR)"}' /tmp/fork-prs.tsv)
+            if ! up_lines=$(fetch_upstream "$branch"); then
+              query_errors=$((query_errors + 1))
+              keep_count=$((keep_count + 1))   # 查询失败，无法判定，保守保留
+              if [[ "$query_errors" -ge 20 ]]; then
+                echo "::error::upstream PR 查询已累计失败 $query_errors 次（疑似 rate limit），熔断中止；已处理的分支不受影响"
+                break
+              fi
+              continue
+            fi
+            prs=$(printf '%s\n' "$fork_lines" "$up_lines" | grep -v '^$' || true)
             if [[ -z "$prs" ]]; then
               keep_count=$((keep_count + 1))   # 无任何 PR，无法判定，保留
               continue
@@ -125,7 +156,7 @@ jobs:
               echo "[FAILED] $branch"
               echo "- [FAILED] $branch — $info" >> /tmp/summary.md
             fi
-          done < /tmp/branches.txt
+          done 3< /tmp/branches.txt
 
           {
             echo "## 分支清理结果"
@@ -142,11 +173,16 @@ jobs:
               echo "| 实际删除 | $deleted_count |"
               echo "| 删除失败 | $failed_count |"
             fi
+            echo "| 查询失败保留 | $query_errors |"
             echo "| 无已合并 PR 保留 | $keep_count |"
             echo ""
             cat /tmp/summary.md
           } >> "$GITHUB_STEP_SUMMARY"
 
+          if [[ "$query_errors" -ge 20 ]]; then
+            echo "::error::有 $query_errors 个分支查询失败（疑似 rate limit），本次运行不完整，请稍后重跑"
+            exit 1
+          fi
           if [[ "$failed_count" -gt 0 ]]; then
             echo "::error::有 $failed_count 个分支删除失败"
             exit 1
