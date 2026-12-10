@@ -65,6 +65,9 @@ type LLMEvalTaskCreateOptions struct {
 
 	RunnerCPU      int `json:"runner_cpu" help:"evaluator container CPU; 0 uses the service default"`
 	RunnerMemoryMB int `json:"runner_memory_mb" help:"evaluator container memory in MB; 0 uses the service default"`
+
+	Quantization string `json:"quantization" help:"precision label stored in target_snapshot for gate compare, e.g. BF16, FP8, Q4_K_M"`
+	ModelSpecId  string `json:"model_spec_id" help:"catalog model_spec_id stored in target_snapshot for gate compare"`
 }
 
 func (o *LLMEvalTaskCreateOptions) Params() (jsonutils.JSONObject, error) {
@@ -134,6 +137,66 @@ type LLMEvalTaskStopOptions struct {
 
 func (o *LLMEvalTaskStopOptions) GetId() string {
 	return o.ID
+}
+
+type LLMEvalTaskGateOptions struct {
+	options.BaseIdOptions
+
+	BaselineEvalTaskId   string  `json:"baseline_eval_task_id" help:"completed baseline evaluation id or name"`
+	Mode                 string  `json:"mode" choices:"same_precision|quantized" help:"compliance budget preset (default same_precision)"`
+	BaselineBenchmarkId  string  `json:"baseline_benchmark_id" help:"optional completed GuideLLM baseline for TTFT/TPS"`
+	CandidateBenchmarkId string  `json:"candidate_benchmark_id" help:"optional completed GuideLLM candidate for TTFT/TPS"`
+	MinStructuredValidity *float64 `json:"min_structured_validity" help:"absolute structured-validity floor (default 0.99)"`
+	MaxScoreDegradation   *float64 `json:"max_score_degradation" help:"max average-score drop vs baseline"`
+	MaxKeyFieldAccuracyDegradation *float64 `json:"max_key_field_accuracy_degradation" help:"max key-field accuracy drop vs baseline"`
+	MaxSemanticConsistencyDegradation *float64 `json:"max_semantic_consistency_degradation" help:"max semantic-consistency drop vs baseline"`
+	MaxStructuredValidityDegradation *float64 `json:"max_structured_validity_degradation" help:"max structured-validity drop vs baseline (quantized default 0.01)"`
+	MaxTtftMs    *float64 `json:"max_ttft_ms" help:"absolute TTFT ceiling; default is not worse than baseline"`
+	MinOutputTps *float64 `json:"min_output_tps" help:"absolute output-TPS floor; default is not worse than baseline"`
+}
+
+func (o *LLMEvalTaskGateOptions) GetId() string {
+	return o.ID
+}
+
+func (o *LLMEvalTaskGateOptions) Params() (jsonutils.JSONObject, error) {
+	body := jsonutils.NewDict()
+	body.Set("baseline_eval_task_id", jsonutils.NewString(o.BaselineEvalTaskId))
+	if o.Mode != "" {
+		body.Set("mode", jsonutils.NewString(o.Mode))
+	}
+	if o.BaselineBenchmarkId != "" {
+		body.Set("baseline_benchmark_id", jsonutils.NewString(o.BaselineBenchmarkId))
+	}
+	if o.CandidateBenchmarkId != "" {
+		body.Set("candidate_benchmark_id", jsonutils.NewString(o.CandidateBenchmarkId))
+	}
+	thresholds := jsonutils.NewDict()
+	if o.MinStructuredValidity != nil {
+		thresholds.Set("min_structured_validity", jsonutils.NewFloat64(*o.MinStructuredValidity))
+	}
+	if o.MaxScoreDegradation != nil {
+		thresholds.Set("max_score_degradation", jsonutils.NewFloat64(*o.MaxScoreDegradation))
+	}
+	if o.MaxKeyFieldAccuracyDegradation != nil {
+		thresholds.Set("max_key_field_accuracy_degradation", jsonutils.NewFloat64(*o.MaxKeyFieldAccuracyDegradation))
+	}
+	if o.MaxSemanticConsistencyDegradation != nil {
+		thresholds.Set("max_semantic_consistency_degradation", jsonutils.NewFloat64(*o.MaxSemanticConsistencyDegradation))
+	}
+	if o.MaxStructuredValidityDegradation != nil {
+		thresholds.Set("max_structured_validity_degradation", jsonutils.NewFloat64(*o.MaxStructuredValidityDegradation))
+	}
+	if o.MaxTtftMs != nil {
+		thresholds.Set("max_ttft_ms", jsonutils.NewFloat64(*o.MaxTtftMs))
+	}
+	if o.MinOutputTps != nil {
+		thresholds.Set("min_output_tps", jsonutils.NewFloat64(*o.MinOutputTps))
+	}
+	if thresholds.Size() > 0 {
+		body.Set("thresholds", thresholds)
+	}
+	return body, nil
 }
 
 type LLMEvalTaskArtifactOptions struct {

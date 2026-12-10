@@ -272,6 +272,13 @@ type LLMEvalTaskCreateInput struct {
 	// comparable.
 	TargetSnapshot     string `json:"target_snapshot,omitempty"`
 	EvalConfigSnapshot string `json:"eval_config_snapshot,omitempty"`
+
+	// Quantization / ModelSpecId are migration-gate labels copied into
+	// TargetSnapshot. Catalog specs already carry Quantization (BF16, FP8,
+	// Q4_K_M, …); the eval task does not own the catalog, so callers pass
+	// the labels explicitly when creating a gate-comparable run.
+	Quantization string `json:"quantization,omitempty"`
+	ModelSpecId  string `json:"model_spec_id,omitempty"`
 }
 
 type LLMEvalTaskUpdateInput struct {

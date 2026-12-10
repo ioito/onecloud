@@ -24,6 +24,7 @@ func init() {
 	cmd.Delete(new(options.LLMEvalTaskDeleteOptions))
 	cmd.Perform("retry", new(options.LLMEvalTaskRetryOptions))
 	cmd.Perform("stop", new(options.LLMEvalTaskStopOptions))
+	cmd.Perform("gate", new(options.LLMEvalTaskGateOptions))
 
 	shell.R(new(options.LLMEvalTaskArtifactOptions), "llm-eval-task-artifacts", "List artifacts of an evaluation task", func(s *mcclient.ClientSession, args *options.LLMEvalTaskArtifactOptions) error {
 		body, err := modules.LLMEvalTasks.ListArtifacts(s, args.ID)

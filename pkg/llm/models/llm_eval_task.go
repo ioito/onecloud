@@ -348,7 +348,7 @@ func prepareLLMEvalCreateInput(
 		input.LLMId, input.LLMDeploymentId, image.Id, image.Name, input.Backend,
 		input.TargetUrl, input.Model, input.Datasets,
 		input.FewShotNum, input.Seed, input.Repeats, input.Limit, input.EvalBatchSize,
-		evalImageVersion(image))
+		evalImageVersion(image), input.Quantization, input.ModelSpecId)
 	return input, nil
 }
 
@@ -359,9 +359,9 @@ func evalTargetSnapshotJSON(
 	llmId, llmDeploymentId, imageId, imageName, backend, targetUrl, model string,
 	datasets []string,
 	fewShotNum, seed, repeats, limit, evalBatchSize int,
-	evalVersion string,
+	evalVersion, quantization, modelSpecId string,
 ) string {
-	return jsonutils.Marshal(map[string]interface{}{
+	payload := map[string]interface{}{
 		"llm_id":            llmId,
 		"llm_deployment_id": llmDeploymentId,
 		"llm_image_id":      imageId,
@@ -376,7 +376,14 @@ func evalTargetSnapshotJSON(
 		"limit":             limit,
 		"eval_batch_size":   evalBatchSize,
 		"eval_version":      evalVersion,
-	}).String()
+	}
+	if q := strings.TrimSpace(quantization); q != "" {
+		payload["quantization"] = q
+	}
+	if spec := strings.TrimSpace(modelSpecId); spec != "" {
+		payload["model_spec_id"] = spec
+	}
+	return jsonutils.Marshal(payload).String()
 }
 
 func normalizeEvalDatasets(datasets []string) ([]string, error) {
@@ -1601,11 +1608,18 @@ func rebuildEvalTargetSnapshot(t *SLLMEvalTask, merged *api.LLMEvalTaskCreateInp
 	} else if image, ok := obj.(*SLLMImage); ok {
 		imageName, version = image.Name, evalImageVersion(image)
 	}
+	quantization, modelSpecId := bench.ParseEvalTargetQuantization(t.TargetSnapshot)
+	if q := strings.TrimSpace(merged.Quantization); q != "" {
+		quantization = q
+	}
+	if spec := strings.TrimSpace(merged.ModelSpecId); spec != "" {
+		modelSpecId = spec
+	}
 	return evalTargetSnapshotJSON(
 		t.LLMId, t.LLMDeploymentId, t.LLMImageId, imageName, t.Backend,
 		merged.TargetUrl, merged.Model, merged.Datasets,
 		merged.FewShotNum, merged.Seed, merged.Repeats, merged.Limit, merged.EvalBatchSize,
-		version)
+		version, quantization, modelSpecId)
 }
 
 // evalRetryPlan turns the two retry flags into what the run task needs.
@@ -1663,6 +1677,142 @@ func (t *SLLMEvalTask) PerformRetry(
 		"regrade_only": regrade,
 	}), userCred, true)
 	return nil, nil
+}
+
+// PerformGate compares this completed evaluation (the candidate) against a
+// completed baseline evaluation under migration / quantization budgets.
+// Optional GuideLLM benchmark ids supply TTFT/TPS; without them those checks
+// are skipped rather than failed so a pure capability gate still works.
+func (t *SLLMEvalTask) PerformGate(
+	ctx context.Context,
+	userCred mcclient.TokenCredential,
+	query jsonutils.JSONObject,
+	input api.LLMEvalGateInput,
+) (jsonutils.JSONObject, error) {
+	baselineId := strings.TrimSpace(input.BaselineEvalTaskId)
+	if baselineId == "" {
+		return nil, httperrors.NewMissingParameterError("baseline_eval_task_id")
+	}
+	mode := strings.TrimSpace(strings.ToLower(input.Mode))
+	switch mode {
+	case "", api.LLMEvalGateModeSamePrecision, api.LLMEvalGateModeQuantized:
+	default:
+		return nil, httperrors.NewInputParameterError(
+			"mode must be %s or %s", api.LLMEvalGateModeSamePrecision, api.LLMEvalGateModeQuantized)
+	}
+
+	baselineObj, err := GetLLMEvalTaskManager().FetchByIdOrName(ctx, userCred, baselineId)
+	if err != nil {
+		return nil, errors.Wrap(err, "fetch baseline evaluation")
+	}
+	baseline := baselineObj.(*SLLMEvalTask)
+	if baseline.Id == t.Id {
+		return nil, httperrors.NewInputParameterError("baseline_eval_task_id must differ from the candidate")
+	}
+	if err := requireCompletedEvalForGate(baseline, "baseline"); err != nil {
+		return nil, err
+	}
+	if err := requireCompletedEvalForGate(t, "candidate"); err != nil {
+		return nil, err
+	}
+
+	baseSide, err := evalGateSideFromTask(baseline)
+	if err != nil {
+		return nil, errors.Wrap(err, "baseline metrics")
+	}
+	candSide, err := evalGateSideFromTask(t)
+	if err != nil {
+		return nil, errors.Wrap(err, "candidate metrics")
+	}
+
+	baseBenchId := strings.TrimSpace(input.BaselineBenchmarkId)
+	candBenchId := strings.TrimSpace(input.CandidateBenchmarkId)
+	if (baseBenchId == "") != (candBenchId == "") {
+		return nil, httperrors.NewInputParameterError(
+			"baseline_benchmark_id and candidate_benchmark_id must be set together")
+	}
+	if baseBenchId != "" {
+		baseBench, err := fetchCompletedBenchmarkForGate(ctx, userCred, baseBenchId, "baseline")
+		if err != nil {
+			return nil, err
+		}
+		candBench, err := fetchCompletedBenchmarkForGate(ctx, userCred, candBenchId, "candidate")
+		if err != nil {
+			return nil, err
+		}
+		attachBenchmarkPerf(&baseSide, baseBench)
+		attachBenchmarkPerf(&candSide, candBench)
+	}
+
+	policy := bench.ResolveEvalGatePolicy(mode, input.Thresholds)
+	result := bench.EvaluateEvalGate(baseSide, candSide, policy)
+	logclient.AddActionLogWithContext(ctx, t, "eval_gate", jsonutils.Marshal(map[string]interface{}{
+		"baseline_eval_task_id":  baseline.Id,
+		"mode":                   result.Mode,
+		"passed":                 result.Passed,
+		"baseline_benchmark_id":  baseBenchId,
+		"candidate_benchmark_id": candBenchId,
+	}), userCred, result.Passed)
+	return jsonutils.Marshal(result), nil
+}
+
+func requireCompletedEvalForGate(task *SLLMEvalTask, role string) error {
+	if task.State != api.LLMEvalStateCompleted {
+		return httperrors.NewInvalidStatusError("%s evaluation is %s, want completed", role, task.State)
+	}
+	if task.Report == nil || task.Report.IsZero() {
+		return httperrors.NewInvalidStatusError("%s evaluation has no report", role)
+	}
+	return nil
+}
+
+func evalGateSideFromTask(task *SLLMEvalTask) (bench.EvalGateSideInput, error) {
+	quantization, modelSpecId := bench.ParseEvalTargetQuantization(task.TargetSnapshot)
+	side := bench.EvalGateSideInput{
+		EvalTaskId:              task.Id,
+		EvalTaskName:            task.Name,
+		State:                   task.State,
+		AverageScore:            task.AverageScore,
+		ExtractionFailureRate:   task.ExtractionFailureRate,
+		Quantization:            quantization,
+		ModelSpecId:             modelSpecId,
+	}
+	if task.Report != nil {
+		side.ExtractionBase = task.Report.ExtractionBase
+		side.HasExtraction = task.Report.ExtractionBase > 0
+		// Prefer the denormalized AverageScore; fall back to the report aggregate
+		// when an older row never copied the column.
+		if side.AverageScore == 0 && task.Report.AverageScore != 0 {
+			side.AverageScore = task.Report.AverageScore
+		}
+		if side.ExtractionFailureRate == 0 && task.Report.ExtractionFailureRate != 0 {
+			side.ExtractionFailureRate = task.Report.ExtractionFailureRate
+		}
+	}
+	return side, nil
+}
+
+func fetchCompletedBenchmarkForGate(
+	ctx context.Context,
+	userCred mcclient.TokenCredential,
+	idOrName, role string,
+) (*SLLMBenchmark, error) {
+	obj, err := GetLLMBenchmarkManager().FetchByIdOrName(ctx, userCred, idOrName)
+	if err != nil {
+		return nil, errors.Wrapf(err, "fetch %s benchmark", role)
+	}
+	b := obj.(*SLLMBenchmark)
+	if b.State != api.LLMBenchmarkStateCompleted {
+		return nil, httperrors.NewInvalidStatusError("%s benchmark is %s, want completed", role, b.State)
+	}
+	return b, nil
+}
+
+func attachBenchmarkPerf(side *bench.EvalGateSideInput, b *SLLMBenchmark) {
+	side.BenchmarkId = b.Id
+	side.TtftMeanMs = b.TimeToFirstTokenMeanMs
+	side.OutputTokensPerSecond = b.OutputTokensPerSecondMean
+	side.HasPerf = true
 }
 
 func (t *SLLMEvalTask) PerformStop(
